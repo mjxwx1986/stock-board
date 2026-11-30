@@ -1166,7 +1166,7 @@ function renderDuckTag(code, mk){
 function renderLiveStrip(){
   const el=document.getElementById('liveStrip'); if(!el) return;
   const sub=document.getElementById('liveSub');
-  fetch('./live/data.json',{cache:'no-store'})
+  fetch('./live/strip.json',{cache:'no-store'})
     .then(function(r){ return r.ok? r.json(): null; })
     .then(function(d){
       if(!d || !d.items || !d.items.length){ el.textContent='暂无榜单（离线打开或尚未生成）'; return; }
