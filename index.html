@@ -1210,7 +1210,7 @@ function renderLiveStrip(){
 if(document.readyState!=='loading') setTimeout(renderLiveStrip,0);
 else document.addEventListener('DOMContentLoaded', renderLiveStrip);
 
-/* ===== 现价可买 / 现价速卖 / 启动潜力 / 为什么算「等待启动」（读 ./live/data.json，与启动潜力榜同源） ===== */
+/* ===== 现价可买 / 启动潜力 / 为什么算「等待启动」（读 ./live/data.json，与启动潜力榜同源） ===== */
 let _lvCache=null,_lvAt=0,_lvReq=null;
 function _lvLoad(){
   if(_lvCache && Date.now()-_lvAt < 90000) return Promise.resolve(_lvCache);
