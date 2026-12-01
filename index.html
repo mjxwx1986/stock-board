@@ -1432,10 +1432,12 @@ async function showStock(code){
 
   /* 板块（同类集群）状态 */
   const secEl = document.getElementById('dSec');
-  if(s.industry && s.m!=='HK'){
+  const _isHK = (s.m==='HK') || String(code||'').length===5;
+  if(s.industry && !_isHK){
     const bits = ['行业：'+s.industry];
     if(s.margin) bits.push('两融标的');
-    const lot = (Number(s.close)||0)*100/1e4;
+    const px0 = Number(s.close) || (Array.isArray(s.c) && s.c.length ? Number(s.c[s.c.length-1]) : 0);
+    const lot = px0*100/1e4;
     if(lot>0) bits.push('一手 '+lot.toFixed(2)+' 万（自有资金可买）');
     secEl.className = 'secchip';
     secEl.textContent = bits.join(' · ');
@@ -1448,7 +1450,7 @@ async function showStock(code){
     secEl.textContent = `板块 #${s.sec.n}（${s.sec.z}只）· ${word} · 20日超额 ${s.sec.x>=0?'+':''}${(s.sec.x*100).toFixed(1)}%`;
   } else {
     secEl.className = 'secchip';
-    secEl.textContent = (s.m==='HK')
+    secEl.textContent = _isHK
       ? '港股 · 该行情源不提供行业分类（A 股有行业/两融标签）'
       : '板块：无同类集群数据';
   }
