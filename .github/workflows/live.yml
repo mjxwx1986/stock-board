@@ -34,7 +34,7 @@ jobs:
 
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: '3.12'
 
       - name: 安装依赖
         run: pip install -q akshare==1.20.38 pandas==2.2.3 numpy==1.26.4 requests
