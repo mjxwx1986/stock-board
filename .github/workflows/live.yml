@@ -1,0 +1,48 @@
+name: live-rank
+
+on:
+  schedule:
+    # 北京时间 09:25–15:05 = UTC 01:25–07:05；GitHub 最小粒度 5 分钟（实际常延迟 1–5 分钟）
+    - cron: '*/5 1-7 * * 1-5'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 非盘中窗口也强行跑一轮（用于验证）
+        type: boolean
+        default: false
+      dry:
+        description: 只算不推送（验证用）
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: live-rank
+  cancel-in-progress: false
+
+jobs:
+  rank:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: _live
+          filter: blob:none
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: 安装依赖
+        run: pip install -q akshare==1.20.38 pandas==2.2.3 numpy==1.26.4 requests
+
+      - name: 跑一轮潜力榜并推送 live/
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PYTHONUNBUFFERED: '1'
+          FORCE: ${{ inputs.force && '1' || '' }}
+          DRY: ${{ inputs.dry && '1' || '' }}
+        run: python _live/run.py
