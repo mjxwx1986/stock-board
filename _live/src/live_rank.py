@@ -17,7 +17,7 @@ import json
 import re
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import numpy as np
@@ -529,7 +529,7 @@ def _scan(market: str, max_n: int, ff, flow_hist, now) -> list[dict]:
 
 def run(max_n: int = 400, top: int = 60, hk_n: int = 150, hk_top: int = 40) -> dict:
     t0 = time.time()
-    now = datetime.now()
+    now = datetime.now(timezone.utc).astimezone(timezone(timedelta(hours=8)))  # 固定北京时间，避免 Actions(UTC) 与容器时区不一致
     global FLOW_WORD
     ff = fund_flow()
     flow_src = "即时"
