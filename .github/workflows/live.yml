@@ -3,7 +3,7 @@ name: live-rank
 on:
   schedule:
     # 北京时间 09:25–15:05 = UTC 01:25–07:05；GitHub 最小粒度 5 分钟（实际常延迟 1–5 分钟）
-    - cron: '*/5 1-7 * * 1-5'
+    - cron: '2-57/5 1-7 * * 1-5'   # 分钟偏移到 :02/:07… 避开整点排队被丢弃
   workflow_dispatch:
     inputs:
       force:
