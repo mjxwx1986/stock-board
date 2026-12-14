@@ -588,6 +588,275 @@ def run(max_n: int = 400, top: int = 60, hk_n: int = 150, hk_top: int = 40) -> d
 
 
 # ---------------------------------------------------------------- 渲染
+LIVE_JS = r"""/* ===== 浏览器直连盘中榜：不依赖云主机/CI，打开页面就用行情接口自己算 ===== */
+(function(){
+  var W={fund:44,pos:23,flat:18,vol:12,quality:10}, WSUM=107;
+  var POOL=null, timer=null, busy=false, lastOK=null, fundMap=null;
+
+  function isNum(v){ return typeof v==='number' && isFinite(v); }
+  function fmt(v,d,u,alt){ return isNum(v) ? v.toFixed(d)+(u||'') : (alt||'—'); }
+  function sfmt(v,d,u,alt){ return isNum(v) ? ((v>=0?'+':'')+v.toFixed(d)+(u||'')) : (alt||'—'); }
+  function esc(s){ return String(s==null?'':s).replace(/[&<>"]/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];}); }
+  function nowBJ(){
+    var t=new Date(), u=t.getTime()+ (t.getTimezoneOffset()*60000) + 8*3600000;
+    return new Date(u);
+  }
+  function inWindow(d){
+    var day=d.getDay(); if(day===0||day===6) return false;
+    var m=d.getHours()*60+d.getMinutes();
+    return (m>=9*60+25 && m<=11*60+35) || (m>=12*60+55 && m<=15*60+5);
+  }
+  function hms(d){ function p(x){return (x<10?'0':'')+x;} return p(d.getHours())+':'+p(d.getMinutes())+':'+p(d.getSeconds()); }
+  function tenc(sym){ return (('65'.indexOf(sym[0])>=0 || sym.slice(0,3)==='900') ? 'sh' : 'sz') + sym; }
+
+  /* ---------- 评分（与 src/live_rank.py 同口径） ---------- */
+  function scoreFund(net_ratio, net_yi){
+    var base=0, note='';
+    if(!isNum(net_ratio) && isNum(net_yi)){
+      var a=Math.abs(net_yi);
+      if(net_yi<=0){ base=0; note='主力净流出'; }
+      else if(a>=2){ base=W.fund; note='主力净额 +'+net_yi.toFixed(2)+' 亿'; }
+      else if(a>=1){ base=W.fund*0.85; note='主力净额 +'+net_yi.toFixed(2)+' 亿'; }
+      else if(a>=0.5){ base=W.fund*0.7; note='主力净额 +'+net_yi.toFixed(2)+' 亿'; }
+      else if(a>=0.2){ base=W.fund*0.55; note='主力净额 +'+net_yi.toFixed(2)+' 亿'; }
+      else { base=W.fund*0.35; note='主力净额 +'+net_yi.toFixed(2)+' 亿（量小）'; }
+      return [base,note];
+    }
+    if(!isNum(net_ratio) || net_ratio<=0){ base=0; note='主力净流出'; }
+    else if(net_ratio>=5){ base=W.fund; note='主力净占比 ≥5%（强吸筹）'; }
+    else if(net_ratio>=3){ base=W.fund*0.8; note='主力净占比 3%~5%'; }
+    else if(net_ratio>=1){ base=W.fund*0.55; note='主力净占比 1%~3%'; }
+    else { base=W.fund*0.3; note='今日主力微净流入（<1%）'; }
+    return [base,note];
+  }
+  function scorePos(p){
+    if(!isNum(p)) return [W.pos*0.5,'位置数据不足'];
+    if(p<=20) return [W.pos,'250 日低位（分位 ≤20%）'];
+    if(p<=40) return [W.pos*0.7,'250 日偏低（分位 20%~40%）'];
+    if(p<=60) return [W.pos*0.4,'250 日中位（40%~60%）'];
+    return [W.pos*0.15,'250 日高位（>60%）'];
+  }
+  function scoreFlat(pct,r60){
+    var b=0, a=Math.abs(pct||0);
+    if(!isNum(pct)) b=0; else if(a<=2) b=1; else if(a<=4) b=0.66; else if(a<=6) b=0.33;
+    var note='今日 '+(isNum(pct)?((pct>=0?'+':'')+pct.toFixed(2)+'%'):'—');
+    if(isNum(r60) && r60>30){ b*=0.5; note+='、60 日已涨 '+r60.toFixed(1)+'%（追高扣分）'; }
+    return [W.flat*b,note];
+  }
+  function scoreVol(vr){
+    if(!isNum(vr) || vr<=0) return [W.vol*0.4,'量比缺失'];
+    if(vr>=1 && vr<=2) return [W.vol,'量比 '+vr.toFixed(2)+'（温和放量）'];
+    if(vr<0.6) return [W.vol*0.3,'量比 '+vr.toFixed(2)+'（明显缩量）'];
+    if(vr<1) return [W.vol*0.7,'量比 '+vr.toFixed(2)];
+    if(vr<=3) return [W.vol*0.7,'量比 '+vr.toFixed(2)];
+    return [W.vol*0.2,'量比 '+vr.toFixed(2)+'（放量过猛）'];
+  }
+  function scoreQuality(cap,pe){
+    var pts=0, note=[];
+    if(isNum(cap) && cap>=40 && cap<=800){ pts+=W.quality/2; note.push('市值 '+cap.toFixed(0)+' 亿'); }
+    else if(isNum(cap) && cap>0) note.push('市值 '+cap.toFixed(0)+' 亿（不在 40~800 亿）');
+    if(isNum(pe) && pe>0 && pe<=40){ pts+=W.quality/2; note.push('PE '+pe.toFixed(1)); }
+    else if(isNum(pe) && pe>0) note.push('PE '+pe.toFixed(1)+'（偏高）');
+    return [pts, note.length?note.join('、'):'质地数据不足'];
+  }
+
+  /* ---------- 拉行情（腾讯 qt.gtimg.cn，脚本标签跨域，不用 CORS） ---------- */
+  function quotes(symbols, cb){
+    var got={}, i=0, pending=0, done=false;
+    function finish(){ if(!done){ done=true; cb(got); } }
+    function next(){
+      if(i>=symbols.length){ if(pending===0) finish(); return; }
+      var batch=symbols.slice(i,i+60); i+=60;
+      var s=document.createElement('script');
+      s.charset='gbk';
+      s.src='https://qt.gtimg.cn/q='+batch.map(tenc).join(',')+'&_='+Date.now();
+      pending++;
+      var settled=false;
+      function ok(){ if(settled) return; settled=true; pending--;
+        batch.forEach(function(sym){
+          var raw=window['v_'+tenc(sym)]; if(!raw) return;
+          var f=String(raw).split('~'); if(f.length<50 || !f[2]) return;
+          got[sym]={price:+f[3], prev:+f[4], vol:+f[6], bid1:+f[9], bid1v:+f[10],
+            ask1:+f[19], ask1v:+f[20], ts:String(f[30]).replace(/[^0-9]/g,''),
+            pct:+f[32], high:+f[33], low:+f[34], turnover:+f[38], pe:+f[39],
+            cap:+(f[45]||f[44]), lu:+f[47], ld:+f[48], vr:+f[49],
+            asks:[0,1,2,3,4].map(function(k){return {p:+f[19+2*k], v:+f[20+2*k]};}),
+            bids:[0,1,2,3,4].map(function(k){return {p:+f[9+2*k], v:+f[10+2*k]};})};
+        });
+        next();
+      }
+      s.onload=ok;
+      s.onerror=function(){ if(settled) return; settled=true; pending--; next(); };
+      setTimeout(function(){ if(!settled) ok(); }, 6000);
+      document.head.appendChild(s);
+      setTimeout(next, 60);   // 小间隔，避免同批叠太多
+    }
+    next();
+  }
+
+  /* ---------- 资金流（东财 JSONP，失败就退回收盘快照值） ---------- */
+  function fundFlow(cb){
+    var s=document.createElement('script'), settled=false;
+    window.__lsFund=function(d){
+      if(settled) return; settled=true;
+      var m={};
+      try{
+        var diff=(d&&d.data&&d.data.diff)||{};
+        Object.keys(diff).forEach(function(k){
+          var it=diff[k], sym=String(it.f12||'');
+          if(!sym) return;
+          var ny=isNum(+it.f62)? (+it.f62)/1e8 : NaN;
+          var nr=isNum(+it.f184)? +it.f184 : NaN;
+          m[sym]={net_yi:ny, net_ratio:nr};
+        });
+      }catch(e){}
+      cb(Object.keys(m).length?m:null);
+    };
+    s.src='https://push2.eastmoney.com/api/qt/clist/get?pn=1&pz=6000&po=1&np=1&fltt=2&invt=2&fid=f62'
+         +'&fs=m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23,m:0+t:81+s:2048&fields=f12,f62,f184&cb=__lsFund&_='+Date.now();
+    s.onerror=function(){ if(!settled){ settled=true; cb(null); } };
+    setTimeout(function(){ if(!settled){ settled=true; cb(null); } }, 5000);
+    document.head.appendChild(s);
+  }
+
+  /* ---------- 组卡片 ---------- */
+  function tags(it){
+    var out=[];
+    if(it.industry) out.push('<span class="tag mut">'+esc(it.industry)+'</span>');
+    if(it.margin) out.push('<span class="tag mut">两融标的</span>');
+    if(it.lot_amount) out.push('<span class="tag mut">一手 '+it.lot_amount.toFixed(2)+' 万</span>');
+    return out.join('');
+  }
+  function card(it,i){
+    var pt=it.parts;
+    var rows='';
+    for(var k=4;k>=0;k--){ var a=(it.asks||[])[k]; rows+='<tr style="color:#c2410c"><td>卖'+(k+1)+'</td><td style="text-align:right">'+fmt(a?a.p:NaN,2)+'</td><td style="text-align:right">'+fmt(a?a.v:NaN,0,' 手')+'</td></tr>'; }
+    rows+='<tr style="font-weight:600"><td>现价</td><td style="text-align:right">'+fmt(it.price,2)+'</td><td></td></tr>';
+    for(var j=0;j<5;j++){ var b=(it.bids||[])[j]; rows+='<tr style="color:#15803d"><td>买'+(j+1)+'</td><td style="text-align:right">'+fmt(b?b.p:NaN,2)+'</td><td style="text-align:right">'+fmt(b?b.v:NaN,0,' 手')+'</td></tr>'; }
+    var spread=(it.bid1 && it.ask1) ? ((it.ask1/it.bid1-1)*100) : NaN;
+    return '<div class="'+(i<=3?'card top':'card')+'">'
+      + '<div class="hd"><span class="rk">#'+i+'</span><span class="nm">'+esc(it.name)+'</span>'
+      + '<span class="cd">'+esc(it.symbol)+'</span><span class="tag">现价可买</span>'+tags(it)
+      + '<span class="tag '+(it.pct>=0?'g':'')+'">今日 '+sfmt(it.pct,2,'%')+'</span>'
+      + '<span class="score">启动潜力 '+it.score+'</span></div>'
+      + '<div class="bar"><i style="width:'+Math.min(100,it.score)+'%"></i></div>'
+      + '<div class="grid">'
+      + '<div><div class="k">现价</div><div class="v">'+fmt(it.price,2)+'</div></div>'
+      + '<div><div class="k">卖一（手）</div><div class="v">'+fmt(it.ask1,2)+' / '+fmt(it.ask1v,0)+'</div></div>'
+      + '<div><div class="k">主力净额</div><div class="v">'+sfmt(it.net_yi,2,' 亿')+'</div></div>'
+      + '<div><div class="k">主力净占比</div><div class="v">'+sfmt(it.net_ratio,2,'%')+'</div></div>'
+      + '<div><div class="k">量比</div><div class="v">'+fmt(it.vr,2)+'</div></div>'
+      + '<div><div class="k">换手率</div><div class="v">'+fmt(it.turnover,2,'%')+'</div></div>'
+      + '<div><div class="k">60 日涨幅</div><div class="v">'+sfmt(it.r60,1,'%')+'</div></div>'
+      + '<div><div class="k">250 日位置</div><div class="v">'+fmt(it.pos250,0,'%')+'</div></div>'
+      + '<div><div class="k">PE(动)</div><div class="v">'+fmt(it.pe,1)+'</div></div>'
+      + '<div><div class="k">总市值</div><div class="v">'+fmt(it.cap,0,' 亿')+'</div></div>'
+      + '<div><div class="k">买一 / 卖一价差</div><div class="v">'+fmt(spread,3,'%')+'</div></div>'
+      + '</div>'
+      + '<div class="why"><b>为什么算「等待启动」：</b>'+it.why.join('·')+'　<br><span class="k">可买依据：</span>'+esc(it.note)+'</div>'
+      + '<details style="margin-top:7px;font-size:12px"><summary style="cursor:pointer;color:#1d4ed8">▸ 展开：命中依据 / 风险 / 五档挂单明细</summary>'
+      + '<div style="display:flex;gap:22px;flex-wrap:wrap;align-items:flex-start;margin-top:7px">'
+      + '<div><b>命中依据</b><div style="color:#475569;line-height:1.8">资金 '+pt.fund+'/44　位置 '+pt.pos+'/23　股价未动 '+pt.flat+'/18　量能 '+pt.vol+'/12　质地 '+pt.quality+'/10<br>合计 '+it.score+'/100（按 107 分折算）</div></div>'
+      + '<div style="min-width:260px"><b>风险</b><ul style="margin:2px 0 0 16px;padding:0;color:#7c2d12;line-height:1.75">'+it.risks.map(function(x){return '<li>'+esc(x)+'</li>';}).join('')+'</ul></div>'
+      + '<div><b>五档挂单明细</b><table style="border-collapse:collapse;font-size:12px;margin-top:2px">'+rows+'</table><div style="color:#94a3b8;margin-top:2px">挂单会变，此表为刷新时点</div></div>'
+      + '</div></details></div>';
+  }
+
+  /* ---------- 主流程 ---------- */
+  function build(){
+    var items=[];
+    POOL.forEach(function(s){
+      if(s.m!=='A') return;
+      var p=s.price, q=s._q;                 // q = 实时快照（可能为空）
+      var price = q? q.price : s.price, pct = q? q.pct : s.pct;
+      if(!(price>0)) return;
+      var base60 = (isNum(s.r60)&&s.price>0) ? s.price/(1+s.r60/100) : NaN;
+      var r60 = (isNum(base60)&&price>0) ? (price/base60-1)*100 : s.r60;
+      var cap = (isNum(s.total_cap_yi)&&s.price>0&&price>0) ? s.total_cap_yi*price/s.price : s.total_cap_yi;
+      var vr = q? q.vr : s.volume_ratio;
+      var turn = q? q.turnover : s.turnover;
+      var pe = (q && isNum(q.pe) && q.pe>0) ? q.pe : s.pe;
+      var f = fundMap && fundMap[s.symbol] ? fundMap[s.symbol] : null;
+      var ny = f&&isNum(f.net_yi) ? f.net_yi : s.net_yi;
+      var nr = f&&isNum(f.net_ratio) ? f.net_ratio : s.net_ratio;
+      var ask1=q?q.ask1:s.ask1, ask1v=q?q.ask1v:s.ask1_vol;
+      var bid1=q?q.bid1:s.bid1, bid1v=q?q.bid1v:s.bid1_vol;
+      var lu=q?(q.lu||s.limit_up):s.limit_up, ld=q?(q.ld||s.limit_down):s.limit_down;
+      var vol=q?q.vol:null, ts=q?q.ts:null;
+      // 可买判定
+      var ok=true, note='';
+      if(!(ask1>0) || !(ask1v>0)){ ok=false; }
+      else if(lu && price>=lu-1e-6){ ok=false; }
+      else if(ld && price<=ld+1e-6){ ok=false; }
+      else note='卖一 '+ask1.toFixed(2)+' × '+Math.round(ask1v)+' 手，现价可直接成交'+(bid1v>0?'':'；买一无挂单，想立刻卖要挂低');
+      if(!ok) return;
+      var sf=scoreFund(nr,ny), sp=scorePos(s.pos250), sa=scoreFlat(pct,r60), sv=scoreVol(vr), sq=scoreQuality(cap,pe);
+      var total=sf[0]+sp[0]+sa[0]+sv[0]+sq[0], score=Math.round(total/WSUM*1000)/10;
+      var risks=['评分只是概率排序，不是买入信号；跌破 MA20 或止损位要离场'];
+      if(isNum(ny)&&ny<=0) risks.unshift('今日主力净流出 '+Math.abs(ny).toFixed(2)+' 亿，资金端还没确认');
+      items.push({symbol:s.symbol,name:s.name,price:price,pct:pct,ask1:ask1,ask1v:ask1v,bid1:bid1,bid1v:bid1v,
+        asks:q?q.asks:s.asks, bids:q?q.bids:s.bids, net_yi:ny, net_ratio:nr, vr:vr, turnover:turn,
+        r60:r60, pos250:s.pos250, pe:pe, cap:cap, score:score, note:note, risks:risks,
+        industry:s.industry, margin:s.margin, lot_amount:s.lot_amount,
+        parts:{fund:+sf[0].toFixed(1),pos:+sp[0].toFixed(1),flat:+sa[0].toFixed(1),vol:+sv[0].toFixed(1),quality:+sq[0].toFixed(1)},
+        why:[sf[1],sp[1],sa[1],sv[1],sq[1]]});
+    });
+    items.sort(function(a,b){ return b.score-a.score; });
+    return items.slice(0,60);
+  }
+
+  function paint(items){
+    var box=document.getElementById('listA'); if(!box) return;
+    box.innerHTML = items.length ? items.map(function(it,i){ return card(it,i+1); }).join('')
+      : '<div class="card">当前没有满足「现价可买」条件的标的。</div>';
+  }
+  function status(txt,bad){
+    var el=document.getElementById('livebar'); if(!el) return;
+    el.innerHTML='<span style="color:'+(bad?'#b45309':'#0a6')+'">'+txt+'</span>'
+      + '　<span style="color:#666">｜ 浏览器直连行情，20 秒自动刷新（仅交易时段）</span>'
+      + '　<button id="rfBtn" style="margin-left:8px;padding:3px 10px;border:1px solid #d0d5dd;background:#fff;border-radius:6px;cursor:pointer">⟳ 立即刷新</button>';
+    var b=document.getElementById('rfBtn'); if(b) b.onclick=function(){ tick(true); };
+  }
+
+  function tick(force){
+    if(busy) return;
+    var d=nowBJ();
+    if(!force && !inWindow(d)) return;
+    busy=true;
+    status('正在刷新…',false);
+    var syms=POOL.filter(function(s){return s.m==='A';}).map(function(s){return s.symbol;});
+    fundFlow(function(fm){
+      fundMap=fm;
+      quotes(syms, function(qs){
+        POOL.forEach(function(s){ if(qs[s.symbol]) s._q=qs[s.symbol]; });
+        var items=build();
+        paint(items);
+        lastOK=nowBJ();
+        status('已刷新 '+hms(lastOK)+'　当前可买 '+items.length+' 只'+(fm?'　资金流：实时':'　资金流：收盘快照')
+               +(inWindow(nowBJ())?'':'（非交易时段，行情＝最近收盘价）'), !fm);
+        busy=false;
+      });
+    });
+  }
+
+  function boot(){
+    fetch('data.json?t='+Date.now(),{cache:'no-store'}).then(function(r){return r.json();}).then(function(d){
+      var all=(d&&d.all)||[];
+      if(!all.length) throw 0;
+      POOL=all.map(function(s){ return Object.assign({},s); });
+      window.__POOL__=POOL;
+      if(POOL.length){ paint(build()); }
+      tick(true);                                  // 打开就先拉一次（收盘后即当日收盘价）
+      if(timer) clearInterval(timer);
+      timer=setInterval(function(){ if(inWindow(nowBJ())) tick(false); }, 20000);
+    }).catch(function(){
+      status('静态快照不可用（data.json 读取失败），显示服务端生成内容',true);
+    });
+  }
+  if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',boot); else boot();
+})();
+"""
+
 PAGE = """<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -619,12 +888,16 @@ h1{{font-size:20px;margin:0 0 6px}}
 .note{{color:#999;font-size:12px;margin-top:10px}}
 </style></head><body><div class="wrap">
 <h1>启动潜力榜 · 现价可买</h1>
-<div class="sub">按「启动潜力分」排序，只列五档有卖单、能按现价直接成交的票。盘中约 60 秒刷新一次。</div>
+<div class="sub">按「启动潜力分」排序，只列五档有卖单、能按现价直接成交的票。页面打开后由浏览器直接连行情自己算，交易时段每 20 秒刷新一次——不用等服务器跑。</div>
 <div class="meta">{META}</div>
-{CARDS}
+<div class="meta" id="livebar">浏览器直连行情准备中…</div>
+<div id="listA">{CARDS}</div>
+<div id="listHK">{CARDS_HK}</div>
 <div class="note">打分口径：中期资金吸筹 {W1} + 位置低 {W2} + 股价未动 {W3} + 量能温和 {W4} + 质地 {W5}。
 五档与资金流为盘中快照，挂单会变，「可买」只代表当下不用排队等卖盘，不代表一定成交。仅用于量化研究，不构成投资建议。</div>
-</div></body></html>
+</div>
+<script>{LIVEJS}</script>
+</body></html>
 """
 
 
@@ -721,9 +994,11 @@ def render(payload: dict) -> str:
 <div class="why"><b>为什么算「等待启动」：</b>{'·'.join(it['why'])}　<br><span class="k">可买依据：</span>{it['buy_note']}</div>
 {detail}
 </div>""")
+    cards_a = cards
+    cards = []
     if payload.get("items_hk"):
         cards.append('<div class="note" style="margin-top:18px"><b>港股部分</b>'
-                     '（港股无主力资金流数据，资金项按 0 计；涨停/跌停不适用）</div>')
+                     '（港股无主力资金流数据，资金项按 0 计；涨停/跌停不适用；浏览器自刷目前只覆盖 A 股，港股为本次快照）</div>')
         for j, hit in enumerate(payload["items_hk"], 1):
             ob_rows_hk = ('<tr><td colspan="3" style="color:#94a3b8">'
                           '港股该行情源不返回五档挂单，无法给出买一/卖一数量</td></tr>')
@@ -764,8 +1039,11 @@ def render(payload: dict) -> str:
 </div>""")
 
     return PAGE.format(
-        META=meta, CARDS="\n".join(cards) if cards else '<div class="card">当前没有满足「现价可买」条件的标的。</div>',
+        META=meta,
+        CARDS="\n".join(cards_a) if cards_a else '<div class="card">当前没有满足「现价可买」条件的标的。</div>',
+        CARDS_HK="\n".join(cards),
         W1=W["fund"], W2=W["pos"], W3=W["flat"], W4=W["vol"], W5=W["quality"],
+        LIVEJS=LIVE_JS,
     )
 
 
