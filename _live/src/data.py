@@ -35,8 +35,75 @@ def _num(series) -> pd.Series:
     return pd.to_numeric(series, errors="coerce")
 
 
+SINA_REFERER = "https://finance.sina.com.cn"
+SINA_HQ_NODE = ("https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/"
+                "Market_Center.getHQNodeData?page={page}&num=100&sort=amount&asc=0&node=hs_a")
+SINA_HK_NODE = ("https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/"
+                "Market_Center.getHKStockData?page={page}&num=100&sort=amount&asc=0&node=qbgg_hk")
+
+
+def _sina_json(url: str):
+    req = urllib.request.Request(url, headers={"Referer": SINA_REFERER,
+                                               "User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return json.loads(r.read().decode("utf-8", "ignore"))
+
+
+def _universe_sina(market: str, n: int) -> pd.DataFrame:
+    """东财 push2 被拦时的兜底：直接走新浪行情中心列表（与东财相互独立）。"""
+    if market == "A":
+        rows, page = [], 1
+        while len(rows) < int(n * 1.8) + 100 and page <= 30:
+            batch = _sina_json(SINA_HQ_NODE.format(page=page))
+            if not isinstance(batch, list) or not batch:
+                break
+            rows.extend(batch)
+            page += 1
+        df = pd.DataFrame(rows)
+        df["price"] = _num(df["trade"])
+        df["amount"] = _num(df["amount"])
+        df = df[df["symbol"].astype(str).str.match(r"^(sh|sz|bj)")]
+        df["name"] = df["name"].astype(str)
+        df = df[~df["name"].str.contains("ST|退|停", na=False)]
+        df = df[df["price"] > 0].sort_values("amount", ascending=False).head(n)
+        df["symbol"] = df["symbol"].str[2:]
+        df["market"] = "A"
+        df["ak_symbol"] = df["symbol"].map(
+            lambda s: ("sh" if s.startswith(("6", "9")) else
+                       "bj" if s.startswith(("4", "8")) else "sz") + s)
+        return df[["market", "symbol", "ak_symbol", "name", "amount", "price"]].reset_index(drop=True)
+
+    rows, page = [], 1
+    while len(rows) < int(n * 1.8) + 100 and page <= 30:
+        batch = _sina_json(SINA_HK_NODE.format(page=page))
+        if not isinstance(batch, list) or not batch:
+            break
+        rows.extend(batch)
+        page += 1
+    df = pd.DataFrame(rows)
+    df["price"] = _num(df["lasttrade"])
+    df["amount"] = _num(df["amount"])
+    df["name"] = df["name"].astype(str)
+    df = df[df["price"] > 0]
+    df = df[~df["name"].str.contains("ST|停", na=False)]
+    df = df.sort_values("amount", ascending=False).head(n)
+    df["symbol"] = df["symbol"].astype(str).str.zfill(5)
+    df["ak_symbol"] = df["symbol"]
+    df["market"] = "HK"
+    return df[["market", "symbol", "ak_symbol", "name", "amount", "price"]].reset_index(drop=True)
+
+
 def get_universe(market: str, n: int | None = None) -> pd.DataFrame:
     """返回股票池：列 [market, symbol, name, amount(成交额), price]"""
+    try:
+        return _get_universe_em(market, n)
+    except Exception as e:  # noqa: BLE001
+        n = n or (A_UNIVERSE if market == "A" else HK_UNIVERSE)
+        print(f"[{market}] 东财列表不可用（{str(e)[:60]}），改用新浪行情中心列表兜底", flush=True)
+        return _universe_sina(market, n)
+
+
+def _get_universe_em(market: str, n: int | None = None) -> pd.DataFrame:
     if market == "A":
         n = n or A_UNIVERSE
         df = _retry(ak.stock_zh_a_spot, desc="A股列表")
