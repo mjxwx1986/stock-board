@@ -43,10 +43,37 @@ SINA_HK_NODE = ("https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v
 
 
 def _sina_json(url: str):
-    req = urllib.request.Request(url, headers={"Referer": SINA_REFERER,
-                                               "User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=20) as r:
-        return json.loads(r.read().decode("utf-8", "ignore"))
+    last = None
+    for i in range(3):
+        try:
+            req = urllib.request.Request(url, headers={"Referer": SINA_REFERER,
+                                                       "User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=20) as r:
+                return json.loads(r.read().decode("utf-8", "ignore"))
+        except Exception as e:  # noqa: BLE001
+            last = e
+            time.sleep(2.0 * (i + 1))
+    raise RuntimeError(f"新浪列表连续失败: {last}")
+
+
+def _universe_panel(market: str, n: int) -> pd.DataFrame:
+    """最后兜底：用本地行情面板（昨日收盘）按成交额取池，完全离线可用。"""
+    from config import ROOT  # 局部导入，避免循环依赖
+    panel = pd.read_pickle(ROOT / "数据" / "行情面板.pkl")
+    panel = panel[panel["market"] == market]
+    last = panel["date"].max()
+    day = panel[panel["date"] == last].copy()
+    day["amount"] = _num(day["amount"])
+    day["price"] = _num(day["close"])
+    day["name"] = day["name"].astype(str)
+    day = day[(day["price"] > 0) & (~day["name"].str.contains("ST|退|停", na=False))]
+    day = day.sort_values("amount", ascending=False).head(n)
+    day["ak_symbol"] = day.apply(
+        lambda r: r["symbol"] if market == "HK"
+        else ("sh" if str(r["symbol"]).startswith(("6", "9")) else
+              "bj" if str(r["symbol"]).startswith(("4", "8")) else "sz") + str(r["symbol"]),
+        axis=1)
+    return day[["market", "symbol", "ak_symbol", "name", "amount", "price"]].reset_index(drop=True)
 
 
 def _universe_sina(market: str, n: int) -> pd.DataFrame:
@@ -94,13 +121,20 @@ def _universe_sina(market: str, n: int) -> pd.DataFrame:
 
 
 def get_universe(market: str, n: int | None = None) -> pd.DataFrame:
-    """返回股票池：列 [market, symbol, name, amount(成交额), price]"""
+    """返回股票池：列 [market, symbol, name, amount(成交额), price]
+
+    三级来源：东财 push2 → 新浪行情中心 → 本地行情面板（离线兜底），任一可用即可。
+    """
+    n = n or (A_UNIVERSE if market == "A" else HK_UNIVERSE)
     try:
         return _get_universe_em(market, n)
     except Exception as e:  # noqa: BLE001
-        n = n or (A_UNIVERSE if market == "A" else HK_UNIVERSE)
         print(f"[{market}] 东财列表不可用（{str(e)[:60]}），改用新浪行情中心列表兜底", flush=True)
+    try:
         return _universe_sina(market, n)
+    except Exception as e:  # noqa: BLE001
+        print(f"[{market}] 新浪列表也不可用（{str(e)[:60]}），改用本地行情面板兜底", flush=True)
+    return _universe_panel(market, n)
 
 
 def _get_universe_em(market: str, n: int | None = None) -> pd.DataFrame:
